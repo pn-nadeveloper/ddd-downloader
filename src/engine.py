@@ -342,11 +342,13 @@ def _format_opts(quality):
             pp['preferredquality'] = '320'
         return {'format': 'ba[ext=m4a]/ba/b' if quality == 'm4a' else 'ba/b', 'postprocessors': [pp]}
     opts = {'format': 'bv*+ba/b', 'merge_output_format': 'mp4'}
+    # lang(원래 음성)을 br보다 앞에 둔다. 비트레이트부터 보면 AI 더빙이 원래 음성보다 높을 때 더빙이 골라진다.
+    # quality는 음량을 압축한 음성(drc)을 뒤로 미룬다.
     if quality == 'best':
-        opts['format_sort'] = ['res', 'fps', 'hdr:12', 'source', 'vcodec', 'br']
+        opts['format_sort'] = ['res', 'fps', 'hdr:12', 'source', 'vcodec', 'lang', 'quality', 'br']
     else:
         # res는 짧은 변 기준이라 세로 쇼츠에도 맞는다. 편집기·플레이어 호환을 위해 H.264/AAC 우선
-        opts['format_sort'] = [f'res:{quality}', 'fps', 'vcodec:h264', 'acodec:aac', 'source']
+        opts['format_sort'] = [f'res:{quality}', 'fps', 'vcodec:h264', 'lang', 'acodec:aac', 'source']
     return opts
 
 

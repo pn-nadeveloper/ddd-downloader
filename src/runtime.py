@@ -16,7 +16,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 APP_NAME = '디디디용 다운로더'
-APP_VERSION = '1.0.1'
+APP_VERSION = '1.0.2'
 
 FROZEN = getattr(sys, 'frozen', False)
 BUNDLE = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent))
@@ -255,7 +255,24 @@ def _import_ytdlp():
     importlib.import_module('extractors')
     _patch_korean_dates()
     _patch_popen()
+    _patch_sorter()
     return mod
+
+
+def _patch_sorter():
+    """yt-dlp는 '720p까지' 같은 형식 정렬 조건을 모든 작업이 함께 쓰는 곳에 적어 둔다.
+    동시에 받으면 서로 덮어써 다른 화질이 골라질 수 있으므로 작업마다 따로 갖게 한다."""
+    try:
+        from yt_dlp.utils import FormatSorter
+        init, shared = FormatSorter.__init__, FormatSorter.settings
+    except (ImportError, AttributeError):
+        return
+
+    def patched(self, *args, **kwargs):
+        self.settings = {k: dict(v) for k, v in shared.items()}
+        init(self, *args, **kwargs)
+
+    FormatSorter.__init__ = patched
 
 
 def _patch_popen():
