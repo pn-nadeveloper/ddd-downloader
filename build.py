@@ -4,6 +4,7 @@ build/tools 에 ffmpeg.exe, ffprobe.exe(와 필요한 dll), deno.exe 가 있어�
 """
 import sys
 import zipfile
+import zlib
 from pathlib import Path
 
 import PyInstaller.__main__
@@ -20,10 +21,9 @@ def pack_tools():
         if need not in [p.name for p in files]:
             sys.exit(f'build/tools 에 {need} 이(가) 없습니다.')
     out = ROOT / 'build' / 'tools.zip'
-    newest = max(p.stat().st_mtime for p in files)
-    if out.exists() and out.stat().st_mtime > newest:
+    if out.exists():  # 내용이 모두 같을 때만 다시 쓴다. 수정 시각만 보면 옛 ffmpeg가 들어갈 수 있다.
         with zipfile.ZipFile(out) as z:
-            if z.namelist() == [p.name for p in files]:
+            if [(m.filename, m.CRC) for m in z.infolist()] == [(p.name, zlib.crc32(p.read_bytes())) for p in files]:
                 return out
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for p in files:

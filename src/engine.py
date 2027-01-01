@@ -1,10 +1,13 @@
 """목록 조회와 다운로드. GUI와 무관하게 동작한다."""
 import datetime as dt
 import gc
+import http.client
+import io
 import json
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -28,6 +31,9 @@ SOURCES = {
     'chzzk': ('치지직', '치지직', f'https://chzzk.naver.com/{CHZZK_ID}',
               {'다시보기': 'videos', '클립': 'clips'}),
 }
+
+# 붙여넣을 수 있는 사이트. 그 밖의 주소는 yt-dlp 범용 추출기가 무엇이든 받아 오므로 막는다.
+HOSTS = ('youtube.com', 'youtu.be', 'chzzk.naver.com', 'x.com', 'twitter.com')
 
 QUALITIES = {
     'best': '최고 화질',
@@ -62,6 +68,35 @@ def check_disk(path, need=0):
         raise DiskLow(free, need)
 
 
+_claims = {}  # 진행 중인 작업 -> 마치는 데 더 필요한 바이트
+_claims_lock = threading.Lock()
+
+
+def claim(job, path, need):
+    """동시에 받는 작업들의 몫까지 합쳐 공간이 충분한지 본다. 그래야 둘 다 중간에 막히지 않고 하나라도 끝난다."""
+    with _claims_lock:
+        _claims.pop(id(job), None)
+        free = runtime.free_space(path)
+        if free is not None and free - need - sum(_claims.values()) < reserve():
+            raise DiskLow(free, need)
+        _claims[id(job)] = need
+
+
+def hold(job, need):
+    with _claims_lock:
+        _claims[id(job)] = need
+
+
+def release(job):
+    with _claims_lock:
+        _claims.pop(id(job), None)
+
+
+def claimed():
+    with _claims_lock:
+        return sum(_claims.values())
+
+
 @dataclass
 class Video:
     key: str
@@ -88,6 +123,9 @@ class Job:
     cancel: bool = field(default=False, repr=False)
     need: int = 0  # 공간 부족으로 멈췄을 때, 마치는 데 더 필요한 바이트
     low_disk: bool = False  # 공간 부족 때문에 녹화를 일찍 끝냈는지
+    go: bool = False  # 공간이 생겨 이어받기로 한 작업(다른 작업이 멈춰 있어도 시작한다)
+    auto_live: bool = False  # 영상으로 넣었지만 방송 중이라 녹화로 바꾼 작업
+    note: str = ''  # '완료' 대신 보여 줄 설명
 
 
 # ---------------------------------------------------------------- yt-dlp 공통
@@ -105,6 +143,25 @@ class _Logger:
         self.errors.append(msg)
 
 
+def read_cookies(path):
+    """메모장 등으로 저장해 인코딩이 바뀐 쿠키 파일도 읽는다."""
+    raw = Path(path).read_bytes()
+    text = raw.decode('utf-16' if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8-sig', 'replace')
+    return '# Netscape HTTP Cookie File\n' + text.replace('\r\n', '\n')  # 첫 줄 표시가 빠진 파일도 읽히게 한다
+
+
+def count_cookies(path):
+    """쓸 수 있는 쿠키 개수. 형식이 잘못됐으면 0."""
+    runtime.load_ytdlp()
+    from yt_dlp.cookies import YoutubeDLCookieJar
+    jar = YoutubeDLCookieJar(io.StringIO(read_cookies(path)))
+    try:
+        jar.load()
+    except Exception:
+        return 0
+    return len(jar)
+
+
 def make_ydl(params=None):
     yt_dlp = runtime.load_ytdlp()
     import extractors
@@ -114,6 +171,7 @@ def make_ydl(params=None):
         'ffmpeg_location': str(tools),
         'js_runtimes': {'deno': {'path': str(tools / 'deno.exe')}},
         'extractor_args': {'youtube': {'lang': ['ko']}, 'youtubetab': {'approximate_date': ['']}},
+        'allowed_extractors': [r'youtube.*', r'ddd:chzzk:.*', r'chzzk:.*', r'twitter.*'],
         'socket_timeout': 20, 'retries': 10, 'fragment_retries': 10, 'extractor_retries': 3,
         # 조각이 빠진 채로 '완료'되면 깨진 영상이 남으므로 반드시 오류로 처리한다
         'skip_unavailable_fragments': False,
@@ -122,8 +180,7 @@ def make_ydl(params=None):
     cookies = runtime.settings['cookies']
     if cookies and os.path.isfile(cookies):
         # yt-dlp는 끝날 때 쿠키 파일을 덮어쓰므로 원본 대신 메모리 사본을 넘긴다
-        import io
-        opts['cookiefile'] = io.StringIO(Path(cookies).read_text('utf-8', 'replace'))
+        opts['cookiefile'] = io.StringIO(read_cookies(cookies))
     opts.update(params or {})
     ydl = yt_dlp.YoutubeDL(opts, auto_init=False)
     ydl.add_info_extractor(extractors.DddChzzkVideoIE())
@@ -132,11 +189,18 @@ def make_ydl(params=None):
     return ydl
 
 
+def settings_cookie_lost():
+    path = runtime.settings['cookies']
+    return bool(path) and not os.path.isfile(path)
+
+
 def friendly_error(e):
     """자주 나는 오류를 한국어로 바꾼다."""
     msg = re.sub(r'\x1b\[[\d;]*m', '', str(e)).strip()
     low = msg.lower()
+    lost = settings_cookie_lost()
     table = [
+        (('netscape format', 'cookieloaderror', 'cookies file must be'), '쿠키 파일을 읽지 못했습니다. 설정에서 해제하거나 다시 등록해 주세요.'),
         (('no space left', 'errno 28'), '저장할 디스크 공간이 부족합니다.'),
         (('private video', 'video is private'), '비공개 영상입니다.'),
         (('members-only', 'join this channel', 'members on level'), '채널 멤버십 전용 영상입니다. 가입한 계정의 쿠키 파일을 설정에 등록해 주세요.'),
@@ -151,7 +215,7 @@ def friendly_error(e):
     ]
     for keys, text in table:
         if any(k in low for k in keys):
-            return text
+            return text + (' (등록했던 쿠키 파일을 찾을 수 없습니다.)' if lost and '쿠키' in text else '')
     msg = re.sub(r'^ERROR:\s*', '', msg)
     msg = re.sub(r'^\[[\w:.+-]+\]\s*(?:[\w-]+:\s*)?', '', msg)
     return msg.split('; please report')[0][:300] or type(e).__name__
@@ -161,8 +225,15 @@ def friendly_error(e):
 
 def _api(url):
     req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.load(r)['content']
+    for wait in (1, 3, None):  # 클립은 수백 번 나눠 읽으므로 한 번 끊겼다고 전체를 포기하지 않는다
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.load(r)['content']
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            code = getattr(e, 'code', 500)
+            if wait is None or (400 <= code < 500 and code != 429):
+                raise
+            time.sleep(wait)
 
 
 def iter_videos(source, tab):
@@ -238,17 +309,23 @@ def parse_links(text):
     return list(dict.fromkeys(u.rstrip('.,)]') for u in found))
 
 
-def job_from_link(url, quality):
-    host = (urllib.parse.urlparse(url).hostname or '').lower()
+def host_in(url, names):
+    try:
+        host = (urllib.parse.urlparse(url).hostname or '').lower()
+    except ValueError:
+        return False
+    return any(host == n or host.endswith('.' + n) for n in names)
 
+
+def job_from_link(url, quality):
     def on(*names):
-        return any(host == n or host.endswith('.' + n) for n in names)
+        return host_in(url, names)
 
     if on('youtube.com', 'youtu.be'):
         folder = '유튜브 링크'
     elif on('chzzk.naver.com'):
         folder = '치지직'
-    elif on('x.com', 'twitter.com', 't.co'):
+    elif on('x.com', 'twitter.com'):
         folder = 'X'
     else:
         folder = '기타'
@@ -305,16 +382,19 @@ def time_text(s):
 def run_job(job, notify):
     """작업 하나를 끝까지 수행한다. notify()는 job의 내용이 바뀔 때마다 불린다."""
     job.state, job.text, job.percent = 'run', '정보 확인 중', 0.0
+    job.go, job.note = False, ''
     notify()
     try:
         if job.cancel:
             raise Cancelled
+        if drive_missing():
+            raise RuntimeError(NO_DRIVE)
         check_disk(runtime.settings['folder'])
         target = Path(runtime.settings['folder']) / job.folder
         target.mkdir(parents=True, exist_ok=True)
         job.path = (_record_live if job.live else _download)(job, target, notify)
         job.percent = 100.0
-        result = 'done', '공간이 부족해 여기까지만 녹화함' if job.low_disk else '완료'
+        result = 'done', '공간이 부족해 여기까지만 녹화함' if job.low_disk else job.note or '완료'
     except Cancelled:
         result = 'cancel', '취소됨'
     except Exception as e:
@@ -322,16 +402,32 @@ def run_job(job, notify):
     # yt-dlp는 중단될 때 받던 파일을 닫지 않는다. 열린 채로 두면 이어받기를 마친 뒤 이름을 바꾸지 못하므로
     # (WinError 32) 상태를 알리기 전에, 즉 누군가 다시 시작하기 전에 정리해서 닫는다.
     gc.collect()
+    release(job)
     job.state, job.text = result
     notify()
+
+
+NO_DRIVE = '저장 드라이브를 찾을 수 없습니다. 연결을 확인하거나 저장 폴더를 바꿔 주세요.'
+
+
+def drive_missing():
+    return not os.path.exists(Path(runtime.settings['folder']).anchor)
 
 
 def _failure(job, e):
     """오류를 (상태, 설명)으로 바꾼다."""
     if job.cancel:
         return 'cancel', '취소됨'
-    if not isinstance(e, DiskLow) and not re.search(r'errno 28|no space left|winerror 112', str(e), re.I):
-        return 'fail', friendly_error(e)
+    if drive_missing():
+        return 'fail', NO_DRIVE
+    if not isinstance(e, DiskLow):
+        if not re.search(r'errno 28|no space left|winerror 112', str(e), re.I):
+            return 'fail', friendly_error(e)
+        free = runtime.free_space(runtime.settings['folder'])
+        if free is not None and free >= reserve():
+            # 저장 드라이브에는 공간이 있으므로 기다려도 풀리지 않는다. 일시중단하면 끝없이 재시도하게 된다.
+            return 'fail', ('파일을 쓰지 못했습니다. 저장 드라이브가 FAT32 형식이면 4GB가 넘는 파일을 담을 수 없고, '
+                            'C: 드라이브가 가득 차도 이 오류가 납니다.')
     job.low_disk = True
     job.need = getattr(e, 'need', 0)
     free = getattr(e, 'free', None) or runtime.free_space(runtime.settings['folder']) or 0
@@ -341,13 +437,21 @@ def _failure(job, e):
 
 
 def _download(job, target, notify):
+    if not host_in(job.url, HOSTS):
+        raise RuntimeError('유튜브, 치지직, X 링크만 받을 수 있습니다.')
     yt_dlp = runtime.load_ytdlp()
     from yt_dlp.extractor.youtube import YoutubeTabIE
-    if YoutubeTabIE.suitable(job.url):
+    from yt_dlp.postprocessor import PostProcessor
+    url = job.url
+    # 재생목록에서 재생하던 영상의 주소(watch?v=...&list=...)는 그 영상 하나만 받는다
+    vid = urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get('v', [''])[0]
+    if host_in(url, ('youtube.com',)) and re.fullmatch(r'[\w-]{11}', vid):
+        url = f'https://www.youtube.com/watch?v={vid}'
+    if YoutubeTabIE.suitable(url):
         raise RuntimeError('채널·재생목록 링크는 한 번에 받을 수 없습니다. 영상 링크를 넣어 주세요.')
 
     is_x = re.match(r'https?://(?:\w+\.)?(?:x|twitter)\.com/.+/status/(\d+)', job.url)
-    last, disk_at, low = [0.0], [0.0], []
+    last, disk_at, low, live, sizes = [0.0], [0.0], [], [], {}
 
     def check():
         if job.cancel:
@@ -364,9 +468,10 @@ def _download(job, target, notify):
             total = d.get('total_bytes') or info.get('filesize') or 0
             need = max(total - (d.get('downloaded_bytes') or 0), 0)
             if total and 'none' in (info.get('vcodec'), info.get('acodec')) and job.quality not in ('mp3', 'm4a'):
-                need += total  # 영상·음성을 합칠 때 같은 크기의 파일이 하나 더 생긴다
+                sizes[d.get('filename')] = total
+                need += sum(sizes.values())  # 영상·음성을 합칠 때 같은 크기의 파일이 하나 더 생긴다
             try:
-                check_disk(target, need)
+                claim(job, target, need)
             except DiskLow as e:
                 low.append(e)
                 raise yt_dlp.utils.DownloadCancelled('저장 공간 부족') from None
@@ -400,11 +505,36 @@ def _download(job, target, notify):
         # X 글에 적힌 외부 링크(트위치 등)까지 따라가서 받지 않는다
         if is_x and not (info.get('extractor_key') or 'Twitter').startswith('Twitter'):
             return '외부 링크'
+        if info.get('is_live') or info.get('live_status') == 'is_live':
+            # yt-dlp에 맡기면 방송이 끝날 때까지 취소도 용량 확인도 되지 않으므로 녹화 기능으로 넘긴다
+            live.append(True)
+            raise yt_dlp.utils.DownloadCancelled('방송 중')
         if info.get('title'):
             job.title = info['title']
             notify()
 
-    suffix = '' if job.quality in ('best', 'mp3', 'm4a') else f' {job.quality}p'
+    class PartGuard(PostProcessor):
+        """멈춘 사이 사이트가 주는 형식이 바뀌었으면(빠른 다시보기 -> mp4, 720p -> 1080p) 처음부터 받는다.
+        그대로 이어 붙이면 앞뒤가 다른 깨진 파일이 된다."""
+
+        def run(self, info):
+            path = info.get('_filename')
+            if path and not info.get('requested_formats'):
+                new = f'{info.get("format_id")} {info.get("protocol")} {info.get("filesize")}'
+                old = runtime.parts.data.get(path)
+                if old and old != new:
+                    p = Path(path)
+                    for f in p.parent.iterdir():
+                        if f.name == p.name + '.ytdl' or f.name.startswith(p.name + '.part'):
+                            f.unlink(missing_ok=True)
+                if old != new:
+                    runtime.parts.put(path, new)
+                part_keys.append(path)
+            return [], info
+
+    part_keys = []
+    # 음원도 이름을 다르게 한다. 같으면 이미 받아 둔 영상을 원본으로 쓰고 지워 버린다.
+    suffix = {'best': '', 'mp3': ' MP3', 'm4a': ' M4A'}.get(job.quality, f' {job.quality}p')
     opts = {
         **_format_opts(job.quality),
         'outtmpl': {'default': str(target).replace('%', '%%') + f'/{DATE} %(title).100s [%(id)s]{suffix}.%(ext)s'},
@@ -414,12 +544,14 @@ def _download(job, target, notify):
     }
     paths, error = [], None
     with make_ydl(opts) as ydl:
+        ydl.add_post_processor(PartGuard(), when='before_dl')
         try:
-            info = ydl.extract_info(job.url, download=True)
+            info = ydl.extract_info(url, download=True)
             for e in (info.get('entries') or [info]) if info else []:
                 paths += [r['filepath'] for r in (e or {}).get('requested_downloads') or [] if r.get('filepath')]
         except yt_dlp.utils.DownloadCancelled:
-            raise low[0] if low else Cancelled() from None
+            if not live:
+                raise low[0] if low else Cancelled() from None
         except yt_dlp.utils.DownloadError as e:
             if job.cancel:
                 raise Cancelled from None
@@ -428,13 +560,21 @@ def _download(job, target, notify):
             error = e
             if not is_x:  # X는 사진만 있는 글일 수 있으니 아래에서 사진을 찾아본다
                 raise
-        if is_x and job.quality not in ('mp3', 'm4a'):
+        if is_x and not live and job.quality not in ('mp3', 'm4a'):
             paths += _x_photos(ydl, is_x[1], job, target, notify)
+    if live:
+        job.live = job.auto_live = True
+        return _record_live(job, target, notify)
+    for path in part_keys:
+        runtime.parts.put(path, None)
     if not paths:
         if error and not re.search('No video could be found|Unsupported URL', str(error)):
             raise error
         raise RuntimeError('받을 수 있는 영상이나 사진이 없습니다.')
     return paths[0]
+
+
+PHOTO_LIMIT = 100 * 1024 ** 2
 
 
 def _x_photos(ydl, post_id, job, target, notify):
@@ -446,7 +586,7 @@ def _x_photos(ydl, post_id, job, target, notify):
         raise RuntimeError('X 게시물 정보를 읽지 못했습니다: ' + friendly_error(e)) from e
     media = (status.get('extended_entities') or {}).get('media') or []
     photos = list(dict.fromkeys(m['media_url_https'] for m in media
-                                if m.get('type') == 'photo' and m.get('media_url_https')))
+                                if m.get('type') == 'photo' and host_in(m.get('media_url_https') or '', ('twimg.com',))))
     if not photos:
         return []
     text = re.sub(r'https?://t\.co/\w+', '', status.get('full_text') or status.get('text') or '')
@@ -461,9 +601,13 @@ def _x_photos(ydl, post_id, job, target, notify):
             raise Cancelled
         job.text, job.percent = f'사진 {n}/{len(photos)}', n / len(photos) * 100
         notify()
-        base, ext = url.rsplit('.', 1)
+        base, _, ext = url.partition('?')[0].rpartition('.')
+        if ext not in ('jpg', 'jpeg', 'png', 'webp'):
+            raise RuntimeError('알 수 없는 사진 형식입니다.')
         path = target / f'{day:%Y-%m-%d} {_safe(text, 60)} [{post_id}]_{n}.{ext}'
-        data = ydl.urlopen(f'{base}?format={ext}&name=orig').read()
+        data = ydl.urlopen(f'{base}?format={ext}&name=orig').read(PHOTO_LIMIT + 1)
+        if len(data) > PHOTO_LIMIT:
+            raise RuntimeError('사진 파일이 비정상적으로 큽니다.')
         tmp = path.with_name(path.name + '.part')
         tmp.write_bytes(data)
         os.replace(tmp, path)
@@ -471,23 +615,80 @@ def _x_photos(ydl, post_id, job, target, notify):
     return saved
 
 
+NOT_LIVE = '아직 시작하지 않았거나 방송 중이 아닙니다.'
+
+
 def _record_live(job, target, notify):
-    """생방송 녹화. 중지하면 그때까지 녹화한 부분을 MP4로 저장한다."""
-    opts = _format_opts(job.quality if job.quality in ('best', '1080', '720', '480') else 'best')
-    with make_ydl({'format': 'b', 'format_sort': opts['format_sort']}) as ydl:
-        info = ydl.extract_info(job.url, download=False)
-    name = f'{dt.datetime.now():%Y-%m-%d %H%M} {_safe(info.get("fulltitle") or info["title"])} [LIVE]'
-    job.title = f'[생방송] {info.get("fulltitle") or info["title"]}'
-    raw = _unique(target / f'{name}.ts')
-    ffmpeg = str(runtime.tools_dir() / 'ffmpeg.exe')
+    """생방송 녹화. 중지하면 그때까지 녹화한 부분을 MP4로 저장한다. 연결이 끊기면 새 파일로 이어서 녹화한다."""
+    sort = _format_opts(job.quality if job.quality in ('best', '1080', '720', '480') else 'best')['format_sort']
+
+    def fetch():
+        with make_ydl({'format': 'b', 'format_sort': sort}) as ydl:
+            return ydl.extract_info(job.url, download=False)
+
+    info = fetch()
+    title = info.get('fulltitle') or info['title']
+    job.title = f'[생방송] {title}'
+    raws, short, lost_at = [], 0, None
+    while True:
+        start = time.monotonic()
+        raw = _record_part(job, info, target / f'{dt.datetime.now():%Y-%m-%d %H%M} {_safe(title)} [LIVE].ts', notify)
+        if raw:
+            raws.append(raw)
+        if job.cancel or job.low_disk:
+            break
+        if not raws:
+            raise RuntimeError('방송 영상을 받지 못했습니다. 방송이 끝났거나 연령 제한 방송일 수 있습니다.')
+        if raw:
+            lost_at = time.monotonic()
+            short = short + 1 if lost_at - start < 20 else 0
+        if short >= 3:
+            break  # 조금 받고 끊기기를 되풀이하면 방송이 끝난 것으로 본다
+        info = _wait_live(job, fetch, lost_at + RECONNECT, notify)
+        if not info:
+            break
+    if not raws:
+        raise Cancelled if job.cancel else DiskLow(runtime.free_space(target) or 0)
+    outs = [_to_mp4(job, raw, target, notify) for raw in raws]
+    if len(outs) > 1:
+        job.note = f'완료 (연결이 끊겨 파일 {len(outs)}개로 저장)'
+    return outs[0]
+
+
+RECONNECT = 180  # 끊긴 방송에 다시 연결해 보는 시간(초)
+
+
+def _wait_live(job, fetch, until, notify):
+    """녹화가 저절로 끝났을 때 방송이 정말 끝났는지 확인한다. 아직 방송 중이면 새 재생 정보를 돌려준다."""
+    while time.monotonic() < until:
+        job.text = '연결이 끊겨 방송 상태를 확인하는 중'
+        notify()
+        for _ in range(10):
+            if job.cancel:
+                return None
+            time.sleep(0.5)
+        try:
+            info = fetch()
+            return info if info.get('is_live') and info.get('url') else None
+        except Exception as e:
+            if friendly_error(e) == NOT_LIVE:
+                return None
+    job.note = '완료 (연결이 끊긴 곳까지 녹화함)'
+    return None
+
+
+def _record_part(job, info, path, notify):
+    """방송을 파일 하나에 녹화한다. 받은 것이 없으면 None."""
+    raw = _unique(path)
     headers = ''.join(f'{k}: {v}\r\n' for k, v in (info.get('http_headers') or {}).items())
     proc = subprocess.Popen(
-        [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y', '-rw_timeout', '30000000', '-headers', headers,
-         '-i', info['url'], '-c', 'copy', '-f', 'mpegts', str(raw)],
+        [str(runtime.tools_dir() / 'ffmpeg.exe'), '-hide_banner', '-loglevel', 'error', '-y',
+         '-rw_timeout', '30000000', '-headers', headers, '-i', info['url'], '-c', 'copy', '-f', 'mpegts', str(raw)],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    runtime.tie_to_app(proc)
     start, asked = time.monotonic(), None
     while proc.poll() is None:
-        free = runtime.free_space(target)
+        free = runtime.free_space(raw.parent)
         if free is not None and free < reserve():
             job.low_disk = True  # 꽉 차서 파일이 깨지기 전에 녹화를 마무리한다
         if (job.cancel or job.low_disk) and asked is None:
@@ -503,22 +704,27 @@ def _record_live(job, target, notify):
         job.text = '녹화 마무리 중' if asked else f'● 녹화 중 {time_text(time.monotonic() - start)} · {size_text(size)}'
         notify()
         time.sleep(0.5)
-    if not raw.exists() or not raw.stat().st_size:
-        raw.unlink(missing_ok=True)
-        if job.cancel:
-            raise Cancelled
-        raise RuntimeError('방송 영상을 받지 못했습니다. 방송이 끝났거나 연령 제한 방송일 수 있습니다.')
+    if raw.exists() and raw.stat().st_size:
+        return raw
+    raw.unlink(missing_ok=True)
+    return None
+
+
+def _to_mp4(job, raw, target, notify):
+    """녹화 원본(.ts)을 MP4로 바꾼다. 공간이 없거나 실패하면 원본을 그대로 둔다."""
     free = runtime.free_space(target)
     if free is not None and free < raw.stat().st_size * 1.05:
-        return str(raw)  # MP4로 바꿀 공간이 없으면 녹화 원본(.ts)을 그대로 둔다
+        return str(raw)
     job.text = 'MP4로 저장 중'
     notify()
     out = _unique(raw.with_suffix('.mp4'))
-    done = subprocess.run([ffmpeg, '-hide_banner', '-loglevel', 'error', '-y', '-i', str(raw), '-c', 'copy',
-                           '-movflags', '+faststart', str(out)],
-                          stdin=subprocess.DEVNULL, capture_output=True, creationflags=NO_WINDOW)
-    if done.returncode or not out.exists():
+    proc = subprocess.Popen([str(runtime.tools_dir() / 'ffmpeg.exe'), '-hide_banner', '-loglevel', 'error', '-y',
+                             '-i', str(raw), '-c', 'copy', '-movflags', '+faststart', str(out)],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=NO_WINDOW)
+    runtime.tie_to_app(proc)
+    if proc.wait() or not out.exists():
         out.unlink(missing_ok=True)
-        return str(raw)  # 변환에 실패해도 녹화 원본은 남긴다
+        return str(raw)
     raw.unlink(missing_ok=True)
     return str(out)

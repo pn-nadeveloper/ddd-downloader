@@ -1,5 +1,7 @@
 """디디디용 다운로더 - 화면."""
 import ctypes
+import hashlib
+import html
 import json
 import os
 import re
@@ -7,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 # 창 모드 exe에는 콘솔이 없어서 stdout이 None이다. 라이브러리가 출력하다 죽지 않게 막는다.
@@ -15,13 +18,20 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, 'w', encoding='utf-8')
 
+
+def _system_dir(getter):
+    buf = ctypes.create_unicode_buffer(260)
+    getattr(ctypes.windll.kernel32, getter)(buf, 260)
+    return buf.value
+
+
 from PySide6.QtCore import (QAbstractTableModel, QEvent, QModelIndex, QObject, QRect, QSize, QSortFilterProxyModel, Qt,
                             QTimer, QUrl, Signal)
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QComboBox, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu,
-                               QMessageBox, QPlainTextEdit, QPushButton, QStackedWidget, QStyle, QSystemTrayIcon,
+                               QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QStackedWidget, QStyle, QSystemTrayIcon,
                                QStyledItemDelegate, QTableView, QVBoxLayout, QWidget)
 
 import engine
@@ -98,11 +108,22 @@ def button(text, slot=None, name=None, tip=None):
     return w
 
 
+def tooltip(text):
+    """영상 제목은 남이 정한 글이다. Qt가 HTML로 해석해 외부 이미지를 불러오지 않도록 글자 그대로 보여 준다."""
+    return '<qt>' + html.escape(text).replace('\n', '<br>') + '</qt>'
+
+
+# 더블클릭으로 바로 열어도 되는 형식. 그 밖의 파일은 위치만 보여 준다.
+OPENABLE = {'.mp4', '.mkv', '.webm', '.ts', '.mov', '.mp3', '.m4a', '.opus', '.jpg', '.jpeg', '.png', '.webp'}
+
+
 def reveal(path):
     """탐색기에서 파일을 선택한 상태로 연다. 파일이 없으면 폴더만 연다."""
     p = Path(path)
     if p.is_file():
-        subprocess.Popen(f'explorer /select,"{p}"')
+        # 이름만 쓰면 exe 옆에 있는 가짜 explorer.exe가 실행될 수 있다
+        explorer = os.path.join(_system_dir('GetWindowsDirectoryW'), 'explorer.exe')
+        subprocess.Popen(f'"{explorer}" /select,"{p}"')
     else:
         while not p.is_dir() and p != p.parent:
             p = p.parent
@@ -112,11 +133,18 @@ def reveal(path):
 def key_from_url(url):
     for pattern, prefix in ((r'(?:youtu\.be/|[?&]v=|/shorts/|/live/)([\w-]{11})(?![\w-])', 'youtube:'),
                             (r'chzzk\.naver\.com/video/(\d+)', 'chzzk:'),
-                            (r'chzzk\.naver\.com/(?:embed/)?clips?/([\w-]+)', 'chzzkclip:')):
+                            (r'chzzk\.naver\.com/(?:embed/)?clips?/([\w-]+)', 'chzzkclip:'),
+                            (r'chzzk\.naver\.com/live/(\w+)', 'chzzklive:'),
+                            (r'(?:x|twitter)\.com/[^?#]+/status/(\d+)', 'x:')):
         m = re.search(pattern, url)
         if m:
             return prefix + m[1]
     return ''
+
+
+def ident(job):
+    """같은 영상인지 가리는 값. 주소 모양이 달라도 영상이 같으면 같다."""
+    return job.key or job.url
 
 
 def received(key):
@@ -153,7 +181,9 @@ class VideoModel(QAbstractTableModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.rows, self.checked, self.got = [], set(), set()
-        self.thumbs = {}
+        self.thumbs, self.failed = OrderedDict(), set()
+        self.blank = QPixmap(THUMB)
+        self.blank.fill(QColor('#2a2d34'))
         self.net = QNetworkAccessManager(self)
 
     def rowCount(self, parent=QModelIndex()):
@@ -169,6 +199,9 @@ class VideoModel(QAbstractTableModel):
     def clear(self):
         self.beginResetModel()
         self.rows, self.checked, self.got = [], set(), set()
+        for key in self.failed:  # 받지 못한 썸네일은 새로고침하면 다시 받아 본다
+            self.thumbs.pop(key, None)
+        self.failed.clear()
         self.endResetModel()
         self.checked_changed.emit()
 
@@ -198,7 +231,7 @@ class VideoModel(QAbstractTableModel):
         elif role == Qt.DecorationRole and col == 1:
             return self._thumb(index.row(), v)
         elif role == Qt.ToolTipRole and col == 1:
-            return v.title
+            return tooltip(v.title)
         elif role == Qt.ForegroundRole and col in (2, 3, 4):
             return QColor(OK if col == 4 and v.key in self.got else SUB)
         elif role == Qt.TextAlignmentRole and col in (2, 3, 4):
@@ -208,14 +241,15 @@ class VideoModel(QAbstractTableModel):
         """화면에 보이는 줄만 그려지므로, 그때 썸네일을 받아 온다."""
         pix = self.thumbs.get(v.key)
         if pix is None:
-            pix = QPixmap(THUMB)
-            pix.fill(QColor('#2a2d34'))
-            self.thumbs[v.key] = pix
+            pix = self.thumbs[v.key] = self.blank
+            while len(self.thumbs) > 800:  # 클립은 수천 개라 모두 들고 있으면 메모리가 계속 는다
+                self.thumbs.popitem(last=False)
             if v.thumb:
                 req = QNetworkRequest(QUrl(v.thumb))
                 req.setTransferTimeout(15000)
                 reply = self.net.get(req)
                 reply.finished.connect(lambda: self._thumb_done(reply, row, v.key))
+        self.thumbs.move_to_end(v.key)
         return pix
 
     def _thumb_done(self, reply, row, key):
@@ -228,6 +262,8 @@ class VideoModel(QAbstractTableModel):
             if row < len(self.rows) and self.rows[row].key == key:
                 i = self.index(row, 1)
                 self.dataChanged.emit(i, i, [Qt.DecorationRole])
+        else:
+            self.failed.add(key)
 
     def set_checked(self, keys, on):
         before = len(self.checked)
@@ -318,6 +354,9 @@ class SourcePage(QWidget):
             row.addWidget(self.live_btn)
             root.addWidget(card)
             bus.live.connect(self.on_live)
+            self.live_timer = QTimer(self, interval=60000)  # 켜 둔 사이 방송이 시작되면 녹화 버튼을 켠다
+            self.live_timer.timeout.connect(lambda: self.isVisible() and spawn(self._live))
+            self.live_timer.start()
 
         self.search = QLineEdit(placeholderText='제목 검색  (예: 노래방송, 봉누도, 26.10)')
         self.search.setClearButtonEnabled(True)
@@ -369,6 +408,8 @@ class SourcePage(QWidget):
         super().showEvent(e)
         if not self.loaded:
             self.reload()
+        elif self.source == 'chzzk':
+            spawn(self._live)
 
     def switch(self, tab):
         if tab != self.tab:
@@ -430,8 +471,10 @@ class SourcePage(QWidget):
                 for r in range(self.proxy.rowCount())]
 
     def select(self, test):
-        self.model.set_checked(list(self.model.checked), False)
-        self.model.set_checked([v.key for v in self.visible_videos() if test(v)], True)
+        """지금 보이는 목록에서만 고른다. 검색으로 가려진 항목의 체크는 건드리지 않는다."""
+        shown = self.visible_videos()
+        self.model.set_checked([v.key for v in shown if not test(v)], False)
+        self.model.set_checked([v.key for v in shown if test(v)], True)
 
     def video_at(self, index):
         return self.model.rows[self.proxy.mapToSource(index).row()]
@@ -460,6 +503,9 @@ class SourcePage(QWidget):
             text, color = f'불러오는 중… {total}개' if total else '불러오는 중…', ACCENT
         else:
             text, color = (f'{total}개 중 {shown}개 표시' if shown != total else f'전체 {total}개'), SUB
+            hidden = n - sum(v.key in self.model.checked for v in self.visible_videos()) if n and shown != total else 0
+            if hidden:
+                text += f' · 검색에 안 보이는 {hidden}개도 선택됨'
         self.status.setText(text)
         self.status.setStyleSheet(f'color: {color};')
 
@@ -474,7 +520,7 @@ class SourcePage(QWidget):
 
     def record(self):
         self.win.enqueue([engine.Job(url=self.live_url, title='치지직 생방송', folder='치지직',
-                                     quality=self.win.quality(), live=True)])
+                                     quality=self.win.quality(), live=True, key=key_from_url(self.live_url))])
 
     def menu(self, pos):
         index = self.view.indexAt(pos)
@@ -491,7 +537,7 @@ class SourcePage(QWidget):
 
 
 class LinkPage(QWidget):
-    def __init__(self, win, title, help_text, placeholder, hosts=None, home=None):
+    def __init__(self, win, title, help_text, placeholder, hosts=engine.HOSTS, home=None):
         super().__init__(objectName='page')
         self.win, self.hosts = win, hosts
         root = QVBoxLayout(self)
@@ -525,7 +571,7 @@ class LinkPage(QWidget):
 
     def links(self):
         links = engine.parse_links(self.edit.toPlainText())
-        good = [u for u in links if not self.hosts or re.match(rf'https?://(?:[\w-]+\.)*(?:{self.hosts})/', u)]
+        good = [u for u in links if engine.host_in(u, self.hosts)]
         return good, len(links) - len(good)
 
     def changed(self):
@@ -568,7 +614,7 @@ class JobModel(QAbstractTableModel):
         if role == Qt.DisplayRole:
             return (j.title, engine.QUALITIES[j.quality].split(' (')[0], j.text)[col]
         if role == Qt.ToolTipRole:
-            return f'{j.title}\n{j.text}' + (f'\n{j.path}' if j.path else '')
+            return tooltip(f'{j.title}\n{j.text}' + (f'\n{j.path}' if j.path else ''))
         if role == Qt.ForegroundRole and col == 1:
             return QColor(SUB)
         if role == Qt.TextAlignmentRole and col == 1:
@@ -584,6 +630,10 @@ class JobModel(QAbstractTableModel):
             if j is job:
                 self.dataChanged.emit(self.index(row, 0), self.index(row, 2))
                 return
+
+    def touch_all(self):
+        if self.jobs:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self.jobs) - 1, 2))
 
     def drop(self, test):
         self.beginResetModel()
@@ -674,7 +724,7 @@ class QueuePage(QWidget):
 
     def open_file(self, j):
         if j.path and os.path.exists(j.path):
-            os.startfile(j.path)
+            os.startfile(j.path) if Path(j.path).suffix.lower() in OPENABLE else reveal(j.path)
 
     def menu(self, pos):
         index = self.view.indexAt(pos)
@@ -691,6 +741,8 @@ class QueuePage(QWidget):
             m.addAction('녹화 중지' if j.live else '취소', lambda: self.win.cancel([j]))
         if j.state in ('fail', 'cancel'):
             m.addAction('다시 받기', lambda: self.win.retry([j]))
+        if j.state in ('done', 'fail', 'cancel'):
+            m.addAction('목록에서 지우기', lambda: (self.model.drop(lambda x: x is j), self.win.refresh_queue()))
         m.addAction('원본 페이지 열기', lambda: QDesktopServices.openUrl(QUrl(j.url)))
         m.exec(self.view.viewport().mapToGlobal(pos))
 
@@ -700,7 +752,14 @@ class QueuePage(QWidget):
 class SettingsPage(QWidget):
     def __init__(self, win):
         super().__init__(objectName='page')
-        root = QVBoxLayout(self)
+        # 창이 작아도 설명이 잘리지 않게 스크롤되도록 한다
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        body = QWidget(objectName='page')
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
+        root = QVBoxLayout(body)
         root.setContentsMargins(24, 20, 24, 12)
         root.setSpacing(12)
         root.addWidget(label('설정', 'h1'))
@@ -775,11 +834,11 @@ class SettingsPage(QWidget):
         if not path:
             return
         try:
-            head = Path(path).read_text('utf-8', 'replace')
+            count = engine.count_cookies(path)
         except OSError as e:
             return warn(self, f'파일을 읽지 못했습니다: {e}')
-        if not any(len(line.split('\t')) == 7 for line in head.splitlines()):
-            return warn(self, 'cookies.txt(Netscape) 형식이 아닙니다.')
+        if not count:
+            return warn(self, '쓸 수 있는 쿠키가 없습니다. cookies.txt(Netscape) 형식으로 내보낸 파일인지 확인해 주세요.')
         self.set_cookie(win, path)
 
     def set_cookie(self, win, path):
@@ -829,12 +888,25 @@ def ask(parent, text, yes='예', no='아니요'):
     return box.clickedButton() is y
 
 
+def choose(parent, text, *answers):
+    """답을 하나 고르게 한다. 창을 닫으면 마지막 답(취소)으로 본다."""
+    box = _box(parent, text, QMessageBox.Question)
+    buttons = [box.addButton(a, QMessageBox.ActionRole) for a in answers[:-1]]
+    last = box.addButton(answers[-1], QMessageBox.RejectRole)
+    box.setEscapeButton(last)
+    box.setDefaultButton(buttons[-1])
+    box.exec()
+    return next((a for a, b in zip(answers, buttons) if b is box.clickedButton()), answers[-1])
+
+
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_NAME)
-        self.resize(1120, 760)
         self.setMinimumSize(900, 560)
+        # 150% 배율이나 작은 노트북에서도 아래쪽 버튼이 화면 밖으로 나가지 않게 한다(제목 표시줄 몫 포함)
+        room = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1120, room.width() - 20), min(760, room.height() - 50))
         self.closing = False
 
         body = QWidget(objectName='page')
@@ -861,7 +933,7 @@ class Window(QMainWindow):
                 self, 'X (트위터)',
                 '게시물 링크를 붙여넣으면 영상과 사진을 원본으로 저장합니다. 여러 개를 한 번에 넣어도 됩니다.\n'
                 '프로필을 연 뒤, 게시물의 공유 버튼 → 링크 복사로 주소를 가져오세요.',
-                f'https://x.com/{engine.X_HANDLE}/status/...', r'x\.com|twitter\.com|t\.co',
+                f'https://x.com/{engine.X_HANDLE}/status/...', ('x.com', 'twitter.com'),
                 (f'@{engine.X_HANDLE} 열기', f'https://x.com/{engine.X_HANDLE}/media'))),
             ('링크로 받기', LinkPage(
                 self, '링크로 받기', '유튜브·치지직(다시보기, 클립, 생방송)·X 링크를 섞어서 넣어도 됩니다. 한 줄에 하나씩 넣어 주세요.',
@@ -956,15 +1028,24 @@ class Window(QMainWindow):
     # 대기열 -------------------------------------------------------
     def enqueue(self, jobs):
         """대기열에 넣는다. 이미 대기 중이거나 받는 중인 것은 뺀다."""
-        active = {(j.url, j.quality) for j in self.queue.model.jobs if j.state in ('wait', 'run', 'pause')}
-        fresh = [j for j in jobs if (j.url, j.quality) not in active]
+        seen = {(ident(j), j.quality) for j in self.queue.model.jobs if j.state in ('wait', 'run', 'pause')}
+        fresh = []
+        for j in jobs:
+            if (ident(j), j.quality) not in seen:
+                seen.add((ident(j), j.quality))
+                fresh.append(j)
         if not fresh:
             if jobs:
                 warn(self, '이미 다운로드 목록에 있습니다.')
-            return bool(jobs)
-        again = [j for j in fresh if j.key and received(j.key)]
-        if again and not ask(self, f'{len(again)}개는 이미 받은 영상입니다. 다시 받을까요?', '모두 받기', '이미 받은 것은 빼기'):
-            fresh = [j for j in fresh if j not in again]
+            return False
+        again = {id(j) for j in fresh if j.key and received(j.key)}
+        if again:
+            everything, skip = '모두 받기', '이미 받은 것은 빼기'
+            answer = choose(self, f'{len(again)}개는 이미 받은 영상입니다. 다시 받을까요?', everything, skip, '취소')
+            if answer == skip:
+                fresh = [j for j in fresh if id(j) not in again]
+            elif answer != everything:
+                return False
         if fresh:
             self.queue.model.add(fresh)
             self.pump()
@@ -975,11 +1056,13 @@ class Window(QMainWindow):
             return
         jobs = self.queue.model.jobs
         running = sum(j.state == 'run' and not j.live for j in jobs)
-        if any(j.state == 'pause' for j in jobs):
-            running = settings['parallel']  # 공간이 생길 때까지 새로 시작하지 않는다
+        stopped = any(j.state == 'pause' for j in jobs)  # 공간이 생길 때까지 새로 시작하지 않는다
+        busy = {ident(j) for j in jobs if j.state == 'run'}  # 같은 영상을 동시에 받으면 한 파일에 섞여 써진다
         for j in jobs:
-            if j.state == 'wait' and (j.live or running < settings['parallel']):
+            if j.state == 'wait' and ident(j) not in busy and (
+                    j.live or running < settings['parallel'] and (j.go or not stopped)):
                 running += not j.live
+                busy.add(ident(j))
                 j.state = 'run'
                 spawn(self._work, j)
         self.refresh_queue()
@@ -990,7 +1073,7 @@ class Window(QMainWindow):
         bus.finished.emit(job)
 
     def on_finished(self, job):
-        if job.state == 'done' and job.key:
+        if job.state == 'done' and job.key and not job.live:
             history[job.key] = job.path
             try:
                 history.save()
@@ -1040,34 +1123,49 @@ class Window(QMainWindow):
         self.queue.alert.setVisible(bool(paused))
         if not paused:
             return
-        # 경계에서 멈춤과 재개를 되풀이하지 않도록 여유를 조금 더 본다
-        goal = engine.reserve() + max(j.need for j in paused) + 512 * 1024 ** 2
-        if free is not None and free >= goal:
-            return self.resume()
+        if free is None:
+            return self.queue.alert_text.setText(engine.NO_DRIVE)
+        # 경계에서 멈춤과 재개를 되풀이하지 않도록 여유를 조금 더 보고, 들어가는 것만 골라 이어받는다
+        room = free - engine.reserve() - engine.claimed() - 512 * 1024 ** 2
+        fits = []
+        for j in paused:
+            if j.need <= room:
+                fits.append(j)
+                room -= j.need
+        if fits:
+            return self.resume(fits)
+        goal = engine.reserve() + engine.claimed() + min(j.need for j in paused) + 512 * 1024 ** 2
         self.queue.alert_text.setText(
-            f'저장 공간이 부족해 일시중단했습니다. 남은 공간 {engine.size_text(free or 0)} → '
+            f'저장 공간이 부족해 일시중단했습니다. 남은 공간 {engine.size_text(free)} → '
             f'{engine.size_text(goal)} 이상이 되면 자동으로 이어받습니다.')
 
-    def resume(self):
+    def resume(self, jobs=None):
         if getattr(self, 'disk_box', None):
             self.disk_box.close()
-        self.retry([j for j in self.queue.model.jobs if j.state == 'pause'])
-        self.watch_disk()
+        jobs = jobs or [j for j in self.queue.model.jobs if j.state == 'pause']
+        for j in jobs:
+            j.go = True
+            engine.hold(j, j.need)  # 다시 시작하기 전까지 다른 작업이 이 자리를 쓰지 않게 맡아 둔다
+        self.retry(jobs)
+        self.queue.alert.setVisible(any(j.state == 'pause' for j in self.queue.model.jobs))
 
     def cancel(self, jobs):
         for j in jobs:
             if j.state in ('wait', 'pause'):
-                j.state, j.text = 'cancel', '취소됨'
-                self.queue.model.touch(j)
+                j.state, j.text, j.go = 'cancel', '취소됨', False
+                engine.release(j)
             elif j.state == 'run':
-                j.cancel = True
+                j.cancel, j.text = True, '중지하는 중…' if j.live else '취소하는 중…'
+        self.queue.model.touch_all()
         self.watch_disk()
         self.pump()
 
     def retry(self, jobs):
         for j in jobs:
             j.cancel, j.state, j.text, j.percent, j.need, j.low_disk = False, 'wait', '대기 중', 0, 0, False
-            self.queue.model.touch(j)
+            if j.auto_live:  # 방송이 끝났으면 이번에는 영상으로 받는다
+                j.live = j.auto_live = False
+        self.queue.model.touch_all()
         self.pump()
 
     def refresh_queue(self):
@@ -1092,6 +1190,7 @@ class Window(QMainWindow):
                 return
             self.closing = True
             self.cancel(active)
+            self.disk_timer.stop()
             self.setEnabled(False)
             self.setWindowTitle(f'{APP_NAME} - 마무리하는 중…')
             limit = time.monotonic() + 10
@@ -1132,18 +1231,36 @@ def create_app():
     return app
 
 
-def main():
-    if '--selftest' in sys.argv:
-        return selftest(sys.argv[sys.argv.index('--selftest') + 1:])
-    app = create_app()
-    win = Window()
-    win.show()
-    # PyInstaller 시작 화면을 닫는다
+def close_splash():
+    """PyInstaller 시작 화면을 닫는다."""
     try:
         import pyi_splash
         pyi_splash.close()
     except ImportError:
         pass
+
+
+def already_running():
+    """두 창이 같은 설정·기록 파일을 번갈아 덮어쓰지 않게 하나만 켠다."""
+    global _mutex
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    _mutex = k32.CreateMutexW(None, 0, 'Local\\DDDDownloader-' + hashlib.sha256(
+        str(runtime.HOME).lower().encode()).hexdigest()[:16])
+    return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+
+
+def main():
+    if '--selftest' in sys.argv:
+        return selftest(sys.argv[sys.argv.index('--selftest') + 1:])
+    app = create_app()
+    if already_running():
+        close_splash()
+        return warn(None, '이미 실행 중입니다. 작업 표시줄에서 열려 있는 창을 확인해 주세요.')
+    win = Window()
+    win.show()
+    close_splash()
     app.exec()
 
 

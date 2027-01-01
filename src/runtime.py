@@ -1,4 +1,5 @@
 """실행 환경: 저장 경로, 설정/기록, ffmpeg·deno 준비, yt-dlp 자체 업데이트."""
+import ctypes
 import hashlib
 import importlib
 import importlib.metadata
@@ -11,16 +12,19 @@ import sys
 import threading
 import urllib.request
 import zipfile
+from ctypes import wintypes
 from pathlib import Path
 
 APP_NAME = '디디디용 다운로더'
-APP_VERSION = '1.0.0'
+APP_VERSION = '1.0.1'
 
 FROZEN = getattr(sys, 'frozen', False)
 BUNDLE = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent))
 # DDD_HOME은 테스트할 때 사용자 설정과 섞이지 않게 하려는 용도
 HOME = Path(os.environ.get('DDD_HOME') or Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'DDDDownloader')
 YTDLP_DIR = HOME / 'yt-dlp'
+# exe 옆이나 사용자 폴더에 놓인 yt-dlp 플러그인(파이썬 코드)을 자동으로 실행하지 않는다
+os.environ['YTDLP_NO_PLUGINS'] = '1'
 
 
 def _videos_dir():
@@ -45,7 +49,7 @@ class JsonStore:
         self.data = dict(defaults)
         self._lock = threading.Lock()
         try:
-            loaded = json.loads(self.path.read_text('utf-8'))
+            loaded = json.loads(self.path.read_text('utf-8-sig'))  # 메모장으로 고치면 BOM이 붙기도 한다
             if isinstance(loaded, dict):
                 self.data.update(loaded)
         except (OSError, ValueError):
@@ -64,6 +68,18 @@ class JsonStore:
     def __setitem__(self, k, v):
         self.data[k] = v
 
+    def put(self, k, v):
+        """작업 스레드에서 값 하나를 바꾸고 바로 저장한다. v가 None이면 지운다."""
+        with self._lock:
+            if v is None:
+                self.data.pop(k, None)
+            else:
+                self.data[k] = v
+        try:
+            self.save()
+        except OSError:
+            pass
+
 
 settings = JsonStore('settings.json', {
     'folder': str(_videos_dir() / '디디디용'),
@@ -74,6 +90,31 @@ settings = JsonStore('settings.json', {
     'min_free_gb': 5,  # 저장 드라이브에 항상 남겨 둘 공간
 })
 history = JsonStore('history.json', {})  # 영상 키 -> 저장된 파일 경로
+parts = JsonStore('parts.json', {})  # 받다 만 파일 -> 어떤 형식을 받던 중이었는지
+
+
+def _sanitize():
+    """직접 고쳤거나 깨진 설정 때문에 프로그램이 켜지지 않는 일이 없게, 이상한 값은 기본값으로 되돌린다."""
+    s = settings.data
+    try:
+        s['parallel'] = min(max(int(s['parallel']), 1), 4)
+    except (TypeError, ValueError, OverflowError):
+        s['parallel'] = 2
+    try:
+        gb = float(s['min_free_gb'])
+        s['min_free_gb'] = (int(gb) if gb == int(gb) else gb) if 0 < gb < 10 ** 6 else 5
+    except (TypeError, ValueError, OverflowError):
+        s['min_free_gb'] = 5
+    if not isinstance(s['folder'], str) or not os.path.isabs(s['folder']):
+        s['folder'] = str(_videos_dir() / '디디디용')
+    for k, default in (('quality', 'best'), ('cookies', '')):
+        if not isinstance(s[k], str):
+            s[k] = default
+    for store in (history, parts):
+        store.data = {k: v for k, v in store.data.items() if isinstance(v, str)}
+
+
+_sanitize()
 
 
 def free_space(path):
@@ -85,6 +126,38 @@ def free_space(path):
         return shutil.disk_usage(p).free
     except OSError:
         return None
+
+
+# ---------------------------------------------------------------- 자식 프로세스
+
+class _JobLimits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
+                ('LimitFlags', wintypes.DWORD), ('MinimumWorkingSetSize', ctypes.c_size_t),
+                ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', wintypes.DWORD),
+                ('Affinity', ctypes.c_size_t), ('PriorityClass', wintypes.DWORD), ('SchedulingClass', wintypes.DWORD),
+                ('IoInfo', ctypes.c_uint64 * 6), ('ProcessMemoryLimit', ctypes.c_size_t),
+                ('JobMemoryLimit', ctypes.c_size_t), ('PeakProcessMemoryUsed', ctypes.c_size_t),
+                ('PeakJobMemoryUsed', ctypes.c_size_t)]
+
+
+_job_lock = threading.Lock()
+_job = None
+
+
+def tie_to_app(proc):
+    """프로그램이 어떻게 끝나든 ffmpeg가 혼자 남아 계속 받지 않도록 함께 끝나게 묶는다."""
+    global _job
+    k32 = ctypes.WinDLL('kernel32')
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    with _job_lock:
+        if _job is None:
+            _job = k32.CreateJobObjectW(None, None)
+            limits = _JobLimits(LimitFlags=0x2000)  # KILL_ON_JOB_CLOSE
+            k32.SetInformationJobObject(_job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+    k32.AssignProcessToJobObject(_job, int(proc._handle))
 
 
 # ---------------------------------------------------------------- ffmpeg / deno
@@ -130,6 +203,13 @@ def _ver(v):
     return tuple(int(x) for x in re.findall(r'\d+', v or '0'))
 
 
+def _check_version(v):
+    """버전 문자열은 폴더 이름으로 쓰이므로 숫자와 점만 허용한다."""
+    if not re.fullmatch(r'\d+(\.\d+)+', str(v)):
+        raise ValueError(f'이상한 버전 번호: {v!r}')
+    return v
+
+
 def bundled_version():
     try:
         return importlib.metadata.version('yt-dlp')
@@ -150,7 +230,7 @@ def load_ytdlp():
         updated = None
         try:
             version = json.loads((YTDLP_DIR / 'current.json').read_text('utf-8'))['version']
-            path = YTDLP_DIR / version
+            path = YTDLP_DIR / _check_version(version)
             if _ver(version) > _ver(bundled_version()) and (path / 'yt_dlp' / '__init__.py').is_file():
                 updated = str(path)
         except (OSError, ValueError, KeyError, TypeError):
@@ -174,7 +254,20 @@ def _import_ytdlp():
     mod = importlib.import_module('yt_dlp')
     importlib.import_module('extractors')
     _patch_korean_dates()
+    _patch_popen()
     return mod
+
+
+def _patch_popen():
+    """yt-dlp가 띄우는 ffmpeg·deno도 프로그램과 함께 끝나게 한다."""
+    from yt_dlp.utils import Popen
+    original = Popen.__init__
+
+    def patched(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        tie_to_app(self)
+
+    Popen.__init__ = patched
 
 
 def _patch_korean_dates():
@@ -193,15 +286,23 @@ def _patch_korean_dates():
     Base._parse_time_text = patched
 
 
+DOWNLOAD_LIMIT = 64 * 1024 ** 2
+
+
 def _get(url):
     req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
     with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read()
+        data = r.read(DOWNLOAD_LIMIT + 1)
+    if len(data) > DOWNLOAD_LIMIT:
+        raise RuntimeError('내려받을 파일이 비정상적으로 큽니다.')
+    return data
 
 
 def _install_wheel(package, version, dest):
     meta = json.loads(_get(f'https://pypi.org/pypi/{package}/{version}/json'))
     wheel = next(u for u in meta['urls'] if u['packagetype'] == 'bdist_wheel')
+    if not wheel['url'].startswith('https://files.pythonhosted.org/'):
+        raise RuntimeError('알 수 없는 주소의 파일이라 설치하지 않았습니다.')
     blob = _get(wheel['url'])
     if hashlib.sha256(blob).hexdigest() != wheel['digests']['sha256']:
         raise RuntimeError('내려받은 파일이 손상되었습니다. 다시 시도해 주세요.')
@@ -212,7 +313,7 @@ def _install_wheel(package, version, dest):
 
 def update_ytdlp(force=False):
     """PyPI에서 최신 yt-dlp를 받는다. 새 버전 번호를, 이미 최신이면 None을 돌려준다."""
-    latest = json.loads(_get('https://pypi.org/pypi/yt-dlp/json'))['info']['version']
+    latest = _check_version(json.loads(_get('https://pypi.org/pypi/yt-dlp/json'))['info']['version'])
     if not force and _ver(latest) <= _ver(load_ytdlp().version.__version__):
         return None
     tmp = YTDLP_DIR / f'{latest}.tmp'
@@ -227,5 +328,7 @@ def update_ytdlp(force=False):
     dest = YTDLP_DIR / latest
     shutil.rmtree(dest, ignore_errors=True)
     os.replace(tmp, dest)
-    (YTDLP_DIR / 'current.json').write_text(json.dumps({'version': latest}), 'utf-8')
+    mark = YTDLP_DIR / 'current.tmp'
+    mark.write_text(json.dumps({'version': latest}), 'utf-8')
+    os.replace(mark, YTDLP_DIR / 'current.json')
     return latest
