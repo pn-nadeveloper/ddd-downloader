@@ -39,7 +39,7 @@ QUALITIES = {
     'best': '최고 화질',
     '1080': '1080p (호환성 좋은 MP4)',
     '720': '720p',
-    '480': '480p (용량 절약)',
+    '480': '480p (없으면 720p)',
     'mp3': '음원만 (MP3)',
     'm4a': '음원만 (M4A, 원본 음질)',
 }
@@ -335,13 +335,26 @@ def job_from_link(url, quality):
 
 # ---------------------------------------------------------------- 다운로드
 
+# 치지직은 1080p·720p·144p만, 유튜브 일부 영상은 720p·360p만 준다. 480p가 없다고 더 낮은 화질로 내려가지 않고
+# 바로 위 화질을 받도록, 앞의 조건부터 차례로 맞는 형식을 찾는다. 맞는 것이 없으면 있는 것 중에서 고른다.
+WANTED = {
+    '480': ('[width>=800][width<=900]',  # 854x480. 위아래가 짧은 영화 비율(854x358)도 480p다
+            '[width>=400][height>=400]'),  # 세로 영상(480x854), 4:3(640x480), 480p가 없으면 720p
+    '720': ('[height>=480]',),
+}
+
+
+def _pick(quality, form):
+    return '/'.join(form.format(cond) for cond in (*WANTED.get(quality, ()), ''))
+
+
 def _format_opts(quality):
     if quality in ('mp3', 'm4a'):
         pp = {'key': 'FFmpegExtractAudio', 'preferredcodec': quality}
         if quality == 'mp3':
             pp['preferredquality'] = '320'
         return {'format': 'ba[ext=m4a]/ba/b' if quality == 'm4a' else 'ba/b', 'postprocessors': [pp]}
-    opts = {'format': 'bv*+ba/b', 'merge_output_format': 'mp4'}
+    opts = {'format': _pick(quality, 'bv*{0}+ba/b{0}'), 'merge_output_format': 'mp4'}
     # lang(원래 음성)을 br보다 앞에 둔다. 비트레이트부터 보면 AI 더빙이 원래 음성보다 높을 때 더빙이 골라진다.
     # quality는 음량을 압축한 음성(drc)을 뒤로 미룬다.
     if quality == 'best':
@@ -622,10 +635,11 @@ NOT_LIVE = '아직 시작하지 않았거나 방송 중이 아닙니다.'
 
 def _record_live(job, target, notify):
     """생방송 녹화. 중지하면 그때까지 녹화한 부분을 MP4로 저장한다. 연결이 끊기면 새 파일로 이어서 녹화한다."""
-    sort = _format_opts(job.quality if job.quality in ('best', '1080', '720', '480') else 'best')['format_sort']
+    quality = job.quality if job.quality in ('best', '1080', '720', '480') else 'best'
+    sort = _format_opts(quality)['format_sort']
 
     def fetch():
-        with make_ydl({'format': 'b', 'format_sort': sort}) as ydl:
+        with make_ydl({'format': _pick(quality, 'b{0}'), 'format_sort': sort}) as ydl:
             return ydl.extract_info(job.url, download=False)
 
     info = fetch()

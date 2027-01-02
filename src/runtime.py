@@ -16,7 +16,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 APP_NAME = '디디디용 다운로더'
-APP_VERSION = '1.0.2'
+APP_VERSION = '1.0.3'
 
 FROZEN = getattr(sys, 'frozen', False)
 BUNDLE = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent))
